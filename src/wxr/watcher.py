@@ -36,53 +36,67 @@ def collect(cfg, state):
     account = cfg.get("account", wx.DEFAULT_ACCOUNT)
     key = wx.my_key(account)
     base = wx.dbdir(account)
-    mdir, sdir, cdir = base/"message", base/"session", base/"contact"
-    snap = wx.snapshot([mdir/"message_0.db", mdir/"message_0.db-wal", mdir/"message_0.db-shm",
-                        sdir/"session.db", sdir/"session.db-wal", sdir/"session.db-shm",
-                        cdir/"contact.db"], dest="/tmp/wxsnap_watch")
-    db = snap/"message_0.db"
-    tables = [r[0] for r in wx.q(db, "select name from sqlite_master where type='table' and name like 'Msg_%'", key)]
+    sdir, cdir = base/"session", base/"contact"
+    shards = wx.message_shards(account)
+    paths = [sdir/"session.db", sdir/"session.db-wal", sdir/"session.db-shm", cdir/"contact.db"]
+    for p in shards:
+        paths += [p, pathlib.Path(str(p) + "-wal"), pathlib.Path(str(p) + "-shm")]
+    snap = wx.snapshot(paths, dest="/tmp/wxsnap_watch")
     uname = {u: (r or n or u) for u, r, n in wx.q(snap/"contact.db", "select username, remark, nick_name from contact", key)} \
         if (snap/"contact.db").exists() else {}
     sess = [r[0] for r in wx.q(snap/"session.db", "select username from SessionTable", key)] \
         if (snap/"session.db").exists() else []
     h2u = {hashlib.md5(u.encode()).hexdigest(): u for u in sess}
-    idmap = {int(r[0]): r[1] for r in wx.q(db, "select rowid, user_name from Name2Id", key)}
     me = wx.me(account)
 
     first = not state["chats"]
-    parts, seeded = [], {}
-    for t in tables:
-        last = state["chats"].get(t)
-        if last is None:
-            seeded[t] = int(wx.q(db, f'select coalesce(max(local_id),0) from "{t}"', key)[0][0])
+    out, seeded = [], {}
+    for src in shards:
+        db = snap/src.name
+        if not db.exists():
             continue
-        parts.append(f'select "{t}" as t, local_id, create_time, real_sender_id, local_type, '
-                     f'message_content, WCDB_CT_message_content from "{t}" where local_id > {int(last)}')
-    if first or not parts:
+        tag = src.name                       # 游标要按分库区分：local_id 只在库内唯一
+        tables = [r[0] for r in wx.q(db, "select name from sqlite_master where type='table' and name like 'Msg_%'", key)]
+        if not tables:
+            continue
+        idmap = {int(r[0]): r[1] for r in wx.q(db, "select rowid, user_name from Name2Id", key)}
+        parts = []
+        for t in tables:
+            skey = f"{tag}/{t}"
+            last = state["chats"].get(skey)
+            if last is None:
+                seeded[skey] = int(wx.q(db, f'select coalesce(max(local_id),0) from "{t}"', key)[0][0])
+                continue
+            parts.append(f'select "{t}" as t, local_id, create_time, real_sender_id, local_type, '
+                         f'message_content, WCDB_CT_message_content from "{t}" where local_id > {int(last)}')
+        if not parts:
+            continue
+        rows = wx.q(db, " union all ".join(parts) + " order by create_time", key)
+        for t, lid, ts, rsid, lt, content, ctype in rows:
+            skey = f"{tag}/{t}"
+            state["chats"][skey] = max(int(state["chats"].get(skey, 0)), int(lid))
+            text = wx.text_of(content, ctype)
+            sender, body = wx.split_sender(text)
+            who = idmap.get(int(rsid or 0), sender) if (rsid and str(rsid).isdigit()) else sender
+            chat = h2u.get(t.replace("Msg_", ""), "")
+            typ = label(lt)
+            body = body.strip()
+            if typ == "卡片":
+                m = re.search(r"<title>(.*?)</title>", body, re.S)
+                body = (m.group(1).strip() if m else "")
+            elif typ != "文本":
+                body = ""
+            out.append(dict(chat=chat, chat_name=uname.get(chat, chat or t), who=uname.get(who, who),
+                            direction="out" if who == me else "in", type=typ,
+                            ts=int(ts or 0), local_id=int(lid), text=body))
+    if first or not out:
         for t, v in seeded.items():
             state["chats"][t] = v
         save_state(state)
-        return []
-    rows = wx.q(db, " union all ".join(parts) + " order by create_time", key)
-    out = []
-    for t, lid, ts, rsid, lt, content, ctype in rows:
-        state["chats"][t] = max(int(state["chats"].get(t, 0)), int(lid))
-        text = wx.text_of(content, ctype)
-        sender, body = wx.split_sender(text)
-        who = idmap.get(int(rsid or 0), sender) if (rsid and str(rsid).isdigit()) else sender
-        chat = h2u.get(t.replace("Msg_", ""), "")
-        typ = label(lt)
-        body = body.strip()
-        if typ == "卡片":
-            m = re.search(r"<title>(.*?)</title>", body, re.S)
-            body = (m.group(1).strip() if m else "")
-        elif typ != "文本":
-            body = ""
-        out.append(dict(chat=chat, chat_name=uname.get(chat, chat or t), who=uname.get(who, who),
-                        direction="out" if who == me else "in", type=typ,
-                        ts=int(ts or 0), local_id=int(lid), text=body))
+        if first:
+            return []
     save_state(state)
+    out.sort(key=lambda m: m["ts"])
     return out
 
 

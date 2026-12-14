@@ -1,5 +1,5 @@
 """读取加密中的微信库（快照副本，不碰运行中的文件句柄）。"""
-import json, os, pathlib, shutil, subprocess, sys
+import json, os, pathlib, shutil, subprocess, sys, threading
 
 from . import config as _cfg
 from .zstd import decompress as _decompress
@@ -22,25 +22,51 @@ def dbdir(account=None):
     return account_dir(account)/"db_storage"
 
 
+def message_shards(account=None):
+    """所有消息分库（微信 4.x 会按时间轮转到 message_0.db / message_1.db / ...）。
+
+    每个分库都有自己的 Msg_* 分表和 Name2Id（rowid 只在库内唯一），
+    只看 message_0.db 会漏掉轮转出去的新消息。
+    """
+    import re
+    base = dbdir(account)/"message"
+    if not base.exists():
+        return []
+    out = [p for p in base.iterdir() if re.fullmatch(r"message_\d+\.db", p.name)]
+    return sorted(out, key=lambda p: int(p.name[len("message_"):-3]))
+
+
+def snapshot_shards(account=None, dest=None):
+    """把全部分库（db + wal + shm）克隆到一个快照目录，返回目录。"""
+    paths = []
+    for p in message_shards(account):
+        paths += [p, pathlib.Path(str(p) + "-wal"), pathlib.Path(str(p) + "-shm")]
+    return snapshot(paths, dest=dest)
+
+
 def my_key(account=None):
     return _cfg.key(account)
+
+
+_snap_lock = threading.Lock()
 
 
 def snapshot(paths, dest=None):
     """APFS clone（毫秒级、CoW），拿不到就普通拷贝。返回快照目录。"""
     dest = pathlib.Path(dest or (pathlib.Path("/tmp")/f"wxsnap_{os.getpid()}"))
     dest.mkdir(parents=True, exist_ok=True)
-    for p in paths:
-        p = pathlib.Path(p)
-        if not p.exists():
-            continue
-        tgt = dest/p.name
-        if tgt.exists():
-            tgt.unlink()
-        try:
-            subprocess.run(["cp", "-c", str(p), str(tgt)], check=True, capture_output=True)
-        except subprocess.CalledProcessError:
-            shutil.copy2(p, tgt)
+    with _snap_lock:                  # 多线程共用一个 dest 时不互相删文件
+        for p in paths:
+            p = pathlib.Path(p)
+            if not p.exists():
+                continue
+            tgt = dest/p.name
+            if tgt.exists():
+                tgt.unlink()
+            try:
+                subprocess.run(["cp", "-c", str(p), str(tgt)], check=True, capture_output=True)
+            except subprocess.CalledProcessError:
+                shutil.copy2(p, tgt)
     return dest
 
 

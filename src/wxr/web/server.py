@@ -72,32 +72,35 @@ def _search(qtext, only_chat, days, limit):
     import time
     from .. import wx as _wx
     key = core._key()
-    db = core._msgdb()
     chats = core.chat_list()
     if only_chat:
         chats = [c for c in chats if c["username"] == only_chat]
     cut = int(time.time() - days * 86400)
     lit = "'%" + qtext.replace("'", "''") + "%'"
-    i2u = core._id2user()
     hits = []
     from concurrent.futures import ThreadPoolExecutor
 
+    shards = [(db, core._id2user(db), core.shard_tables(db)) for db in core._shard_dbs()]
+
     def one(c):
-        try:
-            rows = _wx.q(db, f"select local_id,create_time,real_sender_id,message_content,"
-                             f"WCDB_CT_message_content from {c['table']} "
-                             f"where create_time >= {cut} and message_content like {lit} "
-                             f"order by create_time desc limit 30", key)
-        except Exception:
-            return []
         out = []
-        for lid, ts, sid, content, ctype in rows:
-            body = _wx.text_of(content, ctype) if content not in (None, "") else ""
-            _, body = _wx.split_sender(body)
-            body = core.clean(body)
-            if body:
-                out.append({"chat": c["username"], "chat_name": c["name"], "id": int(lid),
-                            "ts": int(ts or 0), "wxid": i2u.get(int(sid or 0), ""), "text": body[:200]})
+        for shard, i2u, tabs in shards:
+            if c["table"] not in tabs:
+                continue
+            try:
+                rows = _wx.q(shard, f"select local_id,create_time,real_sender_id,message_content,"
+                                    f"WCDB_CT_message_content from {c['table']} "
+                                    f"where create_time >= {cut} and message_content like {lit} "
+                                    f"order by create_time desc limit 30", key)
+            except Exception:
+                continue
+            for lid, ts, sid, content, ctype in rows:
+                body = _wx.text_of(content, ctype) if content not in (None, "") else ""
+                _, body = _wx.split_sender(body)
+                body = core.clean(body)
+                if body:
+                    out.append({"chat": c["username"], "chat_name": c["name"], "id": int(lid),
+                                "ts": int(ts or 0), "wxid": i2u.get(int(sid or 0), ""), "text": body[:200]})
         return out
 
     with ThreadPoolExecutor(max_workers=10) as ex:

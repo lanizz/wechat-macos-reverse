@@ -21,49 +21,63 @@ def build(d, cfg):
     account = cfg.get("account", wx.DEFAULT_ACCOUNT)
     key = wx.my_key(account)
     base = wx.dbdir(account)
-    snap = wx.snapshot([base/"message/message_0.db", base/"message/message_0.db-wal", base/"message/message_0.db-shm",
-                        base/"contact/contact.db", base/"session/session.db"], dest=str(_cfg.state_path("snap_daily")))
-    db = snap/"message_0.db"
+    shards = wx.message_shards(account)
+    paths = [base/"contact/contact.db", base/"session/session.db"]
+    for p in shards:
+        paths += [p, pathlib.Path(str(p) + "-wal"), pathlib.Path(str(p) + "-shm")]
+    snap = wx.snapshot(paths, dest=str(_cfg.state_path("snap_daily")))
     names = {u: (r or n or u) for u, r, n in wx.q(snap/"contact.db", "select username, remark, nick_name from contact", key)}
     h2u = {hashlib.md5(u.encode()).hexdigest(): u for u, in
            wx.q(snap/"session.db", "select username from SessionTable", key)}
-    idmap = {int(r[0]): r[1] for r in wx.q(db, "select rowid, user_name from Name2Id", key)}
     me = wx.me(account)
-    tables = [r[0] for r in wx.q(db, "select name from sqlite_master where type='table' and name like 'Msg_%'", key)]
     a, b = day_bounds(d)
-    parts = [f'select "{t}" as t, local_id, create_time, real_sender_id, local_type, message_content, '
-             f'WCDB_CT_message_content from "{t}" where create_time >= {a} and create_time < {b}' for t in tables]
-    rows = wx.q(db, " union all ".join(parts), key)
     per = {}
     types = {}
-    for t, lid, ts, rsid, lt, content, ctype in rows:
-        chat = h2u.get(t[4:], "")
-        who = idmap.get(int(rsid or 0)) if str(rsid or "").isdigit() else None
-        d_ = per.setdefault(chat, dict(n=0, inn=0, out=0))
-        d_["n"] += 1
-        d_["out" if who == me else "inn"] += 1
-        lt = int(lt or 0)
-        k = "卡片" if (lt & 0xFFFFFFFF) == 49 or lt > 10000 else TYPES.get(lt, "其他")
-        types[k] = types.get(k, 0) + 1
-    # 每个会话的最后一条（全库，不只今天），找「还没回的私聊」
-    latest = wx.q(db, " union all ".join([
-        f'select "{t}", local_id, create_time, real_sender_id, local_type, message_content, WCDB_CT_message_content '
-        f'from "{t}" where local_id = (select max(local_id) from "{t}")' for t in tables]), key)
+    latest = {}                       # chat -> (ts, sid, lt, content, ctype, idmap)
+    for src in shards:
+        db = snap/src.name
+        if not db.exists():
+            continue
+        idmap = {int(r[0]): r[1] for r in wx.q(db, "select rowid, user_name from Name2Id", key)}
+        tables = [r[0] for r in wx.q(db, "select name from sqlite_master where type='table' and name like 'Msg_%'", key)]
+        if not tables:
+            continue
+        parts = [f'select "{t}" as t, local_id, create_time, real_sender_id, local_type, message_content, '
+                 f'WCDB_CT_message_content from "{t}" where create_time >= {a} and create_time < {b}' for t in tables]
+        rows = wx.q(db, " union all ".join(parts), key)
+        for t, lid, ts, rsid, lt, content, ctype in rows:
+            chat = h2u.get(t[4:], "")
+            who = idmap.get(int(rsid or 0)) if str(rsid or "").isdigit() else None
+            d_ = per.setdefault(chat, dict(n=0, inn=0, out=0))
+            d_["n"] += 1
+            d_["out" if who == me else "inn"] += 1
+            lt = int(lt or 0)
+            k = "卡片" if (lt & 0xFFFFFFFF) == 49 or lt > 10000 else TYPES.get(lt, "其他")
+            types[k] = types.get(k, 0) + 1
+        # 每个会话在每个分库里的最后一条；后面按时间取全局最后一条
+        rows = wx.q(db, " union all ".join([
+            f'select "{t}", local_id, create_time, real_sender_id, local_type, message_content, WCDB_CT_message_content '
+            f'from "{t}" where local_id = (select max(local_id) from "{t}")' for t in tables]), key)
+        for t, lid, ts, rsid, lt, content, ctype in rows:
+            chat = h2u.get(t[4:], "")
+            if not chat:
+                continue
+            rec = (int(ts or 0), int(rsid or 0), int(lt or 0), content, ctype, idmap)
+            if chat not in latest or rec[0] > latest[chat][0]:
+                latest[chat] = rec
     pending = []
-    for t, lid, ts, rsid, lt, content, ctype in latest:
-        lt = int(lt or 0)
-        chat = h2u.get(t[4:], "")
-        who = idmap.get(int(rsid or 0)) if str(rsid or "").isdigit() else None
-        if who == me or not chat or chat.endswith("@chatroom"):
+    for chat, (ts, rsid, lt, content, ctype, idmap) in latest.items():
+        who = idmap.get(rsid) if rsid > 0 else None
+        if who == me or chat.endswith("@chatroom"):
             continue
         if not ((lt & 0xFFFFFFFF) == 1):
             continue
-        age = (datetime.datetime.now() - datetime.datetime.fromtimestamp(int(ts or 0)))
+        age = (datetime.datetime.now() - datetime.datetime.fromtimestamp(ts))
         if age < datetime.timedelta(hours=2) or age > datetime.timedelta(days=7):
             continue
         txt = wx.split_sender(wx.text_of(content, ctype))[1]
         txt = re.sub(r"<[^>]+>", "", txt).replace("\n", " ").strip()[:40]
-        pending.append((names.get(chat, chat), int(ts), txt, age))
+        pending.append((names.get(chat, chat), ts, txt, age))
     per = {k: v for k, v in per.items() if v["n"]}
     return per, types, pending, names
 

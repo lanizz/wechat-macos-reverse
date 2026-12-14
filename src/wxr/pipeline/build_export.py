@@ -105,20 +105,27 @@ ss.close()
 # ---------- 用户名 -> 表名 ----------
 cands = set(contacts) | set(sessions) | set(members)
 for s in list(members.values()): cands |= s
-msgdb = sqlite3.connect(SRC/"message/message_0.db"); msgdb.row_factory = sqlite3.Row
-id2user = {}
-for r in msgdb.execute("select rowid,user_name from Name2Id"):
-    if r["user_name"]: id2user[r["rowid"]] = r["user_name"]; cands.add(r["user_name"])
-tables = [r[0] for r in msgdb.execute("select name from sqlite_master where type='table' and name like 'Msg_%'")]
+# 微信 4.x 按时间轮转到 message_0/1/2....db；每个分库的 Name2Id 只在本库有效
+shards = []
+msg_tables = set()
+for p in sorted((SRC/"message").glob("message_*.db")):
+    if not re.fullmatch(r"message_\d+\.db", p.name): continue
+    con = sqlite3.connect(p); con.row_factory = sqlite3.Row
+    id2user = {}
+    for r in con.execute("select rowid,user_name from Name2Id"):
+        if r["user_name"]: id2user[r["rowid"]] = r["user_name"]; cands.add(r["user_name"])
+    tables = [r[0] for r in con.execute("select name from sqlite_master where type='table' and name like 'Msg_%'")]
+    msg_tables |= set(tables)
+    shards.append((con, id2user, set(tables)))
 h2u = {}
 for u in cands: h2u.setdefault(md5(u), u)
 table2user = {}
 unresolved = []
-for t in tables:
+for t in sorted(msg_tables):
     h = t[4:]
     if h in h2u: table2user[t] = h2u[h]
     else: unresolved.append(t)
-print(f"tables={len(tables)} resolved={len(table2user)} unresolved={len(unresolved)}")
+print(f"shards={len(shards)} tables={len(msg_tables)} resolved={len(table2user)} unresolved={len(unresolved)}")
 
 # ---------- 输出库 ----------
 if (OUT/"wechat.db").exists(): (OUT/"wechat.db").unlink()
@@ -135,23 +142,26 @@ od.executemany("insert into contacts values(?,?,?,?,?,?)",
 od.commit()
 
 total = 0; chat_rows = []
-for t in sorted(tables):
+for t in sorted(msg_tables):
     user = table2user.get(t)
     if not user: continue
     info = contacts.get(user, {})
     cname = info.get("display") or sessions.get(user,{}).get("summary","") or user
     rows = []
-    for r in msgdb.execute(f"select local_id,local_type,real_sender_id,create_time,message_content,compress_content from {t} order by create_time"):
-        body = dec(r["message_content"]) or dec(r["compress_content"])
-        snd = id2user.get(r["real_sender_id"], "")
-        snd, body = strip_sender(body, snd)
-        if not snd: snd = SELF if not user.endswith("@chatroom") else ""
-        name = "我" if snd == SELF or snd == "" and not user.endswith("@chatroom") else (contacts.get(snd,{}).get("display") or snd)
-        txt = render(body, r["local_type"]) or f"[type {r['local_type']}] {body[:120]}"
-        rows.append((user, r["local_id"], r["create_time"], snd, name,
-                     "out" if snd == SELF else "in", r["local_type"],
-                     type_name(r["local_type"]), txt))
+    for con, id2user, tables in shards:
+        if t not in tables: continue
+        for r in con.execute(f"select local_id,local_type,real_sender_id,create_time,message_content,compress_content from {t} order by create_time"):
+            body = dec(r["message_content"]) or dec(r["compress_content"])
+            snd = id2user.get(r["real_sender_id"], "")
+            snd, body = strip_sender(body, snd)
+            if not snd: snd = SELF if not user.endswith("@chatroom") else ""
+            name = "我" if snd == SELF or snd == "" and not user.endswith("@chatroom") else (contacts.get(snd,{}).get("display") or snd)
+            txt = render(body, r["local_type"]) or f"[type {r['local_type']}] {body[:120]}"
+            rows.append((user, r["local_id"], r["create_time"], snd, name,
+                         "out" if snd == SELF else "in", r["local_type"],
+                         type_name(r["local_type"]), txt))
     if not rows: continue
+    rows.sort(key=lambda x: x[2])
     od.executemany("insert into messages(chat,local_id,ts,sender,sender_name,direction,raw_type,type,text) values(?,?,?,?,?,?,?,?,?)", rows)
     first, last = rows[0][2], rows[-1][2]
     chat_rows.append((user, cname, info.get("kind","person"), len(rows), first, last, sessions.get(user,{}).get("summary","")))

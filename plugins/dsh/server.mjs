@@ -90,12 +90,39 @@ function snapshot(name, files, maxAgeMs) {
       fs.copyFileSync(src, dst)
     }
   }
-  if (hit) { try { fs.rmSync(hit.dir, { recursive: true, force: true }) } catch {} }
+  if (hit) {
+    // 并发请求可能还拿着旧目录，延迟回收，不要立刻删
+    const old = hit.dir
+    setTimeout(() => { try { fs.rmSync(old, { recursive: true, force: true }) } catch {} }, 30000).unref?.()
+  }
   snaps.set(name, { at: now, dir })
   return dir
 }
 
-const msgDir = () => snapshot('msg', ['message/message_0.db', 'message/message_0.db-wal', 'message/message_0.db-shm'], 4000)
+// 微信 4.x 按时间轮转到 message_0.db / message_1.db / ...，每个分库有自己的 Msg_* 表和 Name2Id
+function messageShards() {
+  const d = path.join(dbdir(), 'message')
+  try {
+    return fs.readdirSync(d)
+      .filter((f) => /^message_\d+\.db$/.test(f))
+      .sort((a, b) => Number(a.slice(8, -3)) - Number(b.slice(8, -3)))
+  } catch { return [] }
+}
+
+function msgFiles() {
+  return messageShards().flatMap((f) => {
+    const p = 'message/' + f
+    return [p, p + '-wal', p + '-shm']
+  })
+}
+
+const msgDir = () => snapshot('msg', msgFiles(), 4000)
+
+function shardDbs() {
+  const dir = msgContext()
+  return messageShards().map((f) => path.join(dir, f)).filter((p) => fs.existsSync(p))
+}
+
 const sessionDir = () => snapshot('session', ['session/session.db', 'session/session.db-wal', 'session/session.db-shm'], 30000)
 const contactDir = () => snapshot('contact', ['contact/contact.db', 'contact/contact.db-wal', 'contact/contact.db-shm'], 120000)
 
@@ -145,14 +172,36 @@ function decode(s) {
   return s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&')
 }
 
-let cache = { tables: null, id2user: null, names: null, namesAt: 0 }
+let cache = { names: null, namesAt: 0, msgDirPath: '', shardTables: new Map(), shardId2user: new Map() }
+
+// 快照目录换了就丢掉按库缓存（分库里的 rowid / 表集合都是库内独立）
+function msgContext() {
+  const dir = msgDir()
+  if (cache.msgDirPath !== dir) {
+    cache.msgDirPath = dir
+    cache.shardTables = new Map()
+    cache.shardId2user = new Map()
+  }
+  return dir
+}
+
+function shardTables(db) {
+  let s = cache.shardTables.get(db)
+  if (!s) {
+    try {
+      s = new Set(q(db, "select name from sqlite_master where type='table' and name like 'Msg_%'").map((r) => r[0]))
+    } catch {
+      s = new Set()
+    }
+    cache.shardTables.set(db, s)
+  }
+  return s
+}
 
 function tables() {
-  if (!cache.tables) {
-    const rows = q(path.join(msgDir(), 'message_0.db'), "select name from sqlite_master where type='table' and name like 'Msg_%'")
-    cache.tables = new Set(rows.map((r) => r[0]))
-  }
-  return cache.tables
+  const s = new Set()
+  for (const db of shardDbs()) for (const n of shardTables(db)) s.add(n)
+  return s
 }
 
 function tableOf(username) {
@@ -160,13 +209,14 @@ function tableOf(username) {
   return tables().has(t) ? t : null
 }
 
-function id2user() {
-  if (!cache.id2user) {
-    const m = new Map()
-    for (const [rowid, uname] of q(path.join(msgDir(), 'message_0.db'), 'select rowid,user_name from Name2Id')) m.set(Number(rowid), uname)
-    cache.id2user = m
+function id2user(db) {
+  let m = cache.shardId2user.get(db)
+  if (!m) {
+    m = new Map()
+    for (const [rowid, uname] of q(db, 'select rowid,user_name from Name2Id')) m.set(Number(rowid), uname)
+    cache.shardId2user.set(db, m)
   }
-  return cache.id2user
+  return m
 }
 
 function names() {
@@ -210,43 +260,63 @@ export function chats() {
 
 export function messages(username, { limit = 60, before_ts = 0, after_ts = 0 } = {}) {
   const t = tableOf(username)
-  if (!t) return []
+  const n = Number(limit)
+  if (!t || !n) return []
   const where = []
   if (before_ts) where.push('create_time < ' + Number(before_ts))
   if (after_ts) where.push('create_time > ' + Number(after_ts))
   const w = where.length ? 'where ' + where.join(' and ') : ''
-  const rows = q(path.join(msgDir(), 'message_0.db'),
-    `select local_id,local_type,create_time,real_sender_id,message_content,WCDB_CT_message_content from ${t} ${w} order by local_id desc limit ${Number(limit)}`)
-  const i2u = id2user()
   const nm = names()
   const mine = me()
   const out = []
-  for (const [lid, lt, ts, sid, content, ctype] of rows.reverse()) {
-    let body = textOf(content, ctype)
-    let snd
-    ;[snd, body] = splitSender(body)
-    snd = snd || i2u.get(Number(sid || 0)) || ''
-    const isMine = snd === mine
-    out.push({
-      id: Number(lid), ts: Number(ts || 0), type: label(lt),
-      from: isMine ? 'me' : nm.get(snd) || snd || '对方',
-      sender: snd, mine: isMine, text: clean(body),
-    })
+  for (const db of shardDbs()) {
+    if (!shardTables(db).has(t)) continue
+    let rows = []
+    try {
+      rows = q(db, `select local_id,local_type,create_time,real_sender_id,message_content,WCDB_CT_message_content from ${t} ${w} order by create_time desc, local_id desc limit ${n}`)
+    } catch {
+      continue
+    }
+    const i2u = id2user(db)
+    for (const [lid, lt, ts, sid, content, ctype] of rows) {
+      let body = textOf(content, ctype)
+      let snd
+      ;[snd, body] = splitSender(body)
+      snd = snd || i2u.get(Number(sid || 0)) || ''
+      const isMine = snd === mine
+      out.push({
+        id: Number(lid), ts: Number(ts || 0), type: label(lt),
+        from: isMine ? 'me' : nm.get(snd) || snd || '对方',
+        sender: snd, mine: isMine, text: clean(body),
+      })
+    }
   }
-  return out
+  out.sort((a, b) => a.ts - b.ts || a.id - b.id)
+  return out.slice(-n)
 }
 
 export function senders(username) {
   const t = tableOf(username)
   if (!t) return { senders: [], total: 0 }
-  const rows = q(path.join(msgDir(), 'message_0.db'),
-    `select real_sender_id,count(*) from ${t} group by real_sender_id order by count(*) desc`)
-  const i2u = id2user()
   const nm = names()
-  const out = rows.map(([sid, n]) => {
-    const wxid = i2u.get(Number(sid || 0)) || ''
-    return { wxid, name: nm.get(wxid) || wxid || '未知', count: Number(n) }
-  })
+  const counts = new Map()               // real_sender_id 只在库内唯一，先按分库映射成 wxid 再合并
+  for (const db of shardDbs()) {
+    if (!shardTables(db).has(t)) continue
+    let rows = []
+    try {
+      rows = q(db, `select real_sender_id,count(*) from ${t} group by real_sender_id order by count(*) desc`)
+    } catch {
+      continue
+    }
+    const i2u = id2user(db)
+    for (const [sid, n] of rows) {
+      const wxid = i2u.get(Number(sid || 0)) || ''
+      counts.set(wxid, (counts.get(wxid) || 0) + Number(n))
+    }
+  }
+  const out = [...counts.entries()]
+    .map(([wxid, n]) => ({ wxid, name: nm.get(wxid) || wxid || '未知', count: n }))
+    .sort((a, b) => b.count - a.count)
   return { senders: out, total: out.reduce((a, b) => a + b.count, 0) }
 }
 
@@ -271,8 +341,7 @@ export async function search(keyword, { days = 90, limit = 200, chat = '' } = {}
   const cut = Math.floor(Date.now() / 1000) - days * 86400
   const lit = "'%" + String(keyword).replace(/'/g, "''") + "%'"
   const list = chats().filter((c) => !chat || c.username === chat)
-  const db = path.join(msgDir(), 'message_0.db')
-  const i2u = id2user()
+  const shards = shardDbs().map((db) => ({ db, tabs: shardTables(db), i2u: id2user(db) }))
 
   // 一次进程里查一批会话（UNION ALL），否则 180 次进程启动就是十几秒
   const CHUNK = 12
@@ -281,31 +350,33 @@ export async function search(keyword, { days = 90, limit = 200, chat = '' } = {}
 
   const hits = []
   const run = async (group) => {
-    const parts = group
-      .map((c) => {
-        const t = tableOf(c.username)
-        if (!t) return null
-        const inner = `select '${c.username.replace(/'/g, "''")}' as ch, local_id, create_time, real_sender_id, message_content, WCDB_CT_message_content from ${t} where create_time >= ${cut} and message_content like ${lit} order by create_time desc limit 20`
-        return `select * from (${inner})`
-      })
-      .filter(Boolean)
-    if (!parts.length) return
-    let rows = []
-    try {
-      rows = q(db, parts.join(' union all '))
-    } catch {
-      return
-    }
-    const byChat = new Map(group.map((c) => [c.username, c]))
-    for (const [ch, lid, ts, sid, content, ctype] of rows) {
-      let body = textOf(content, ctype)
-      body = clean(splitSender(body)[1])
-      if (!body) continue
-      const c = byChat.get(ch)
-      hits.push({
-        chat: ch, chat_name: c ? c.name : ch, id: Number(lid), ts: Number(ts || 0),
-        wxid: i2u.get(Number(sid || 0)) || '', text: body.slice(0, 200),
-      })
+    for (const { db, tabs, i2u } of shards) {
+      const parts = group
+        .map((c) => {
+          const t = tableOf(c.username)
+          if (!t || !tabs.has(t)) return null
+          const inner = `select '${c.username.replace(/'/g, "''")}' as ch, local_id, create_time, real_sender_id, message_content, WCDB_CT_message_content from ${t} where create_time >= ${cut} and message_content like ${lit} order by create_time desc limit 20`
+          return `select * from (${inner})`
+        })
+        .filter(Boolean)
+      if (!parts.length) continue
+      let rows = []
+      try {
+        rows = q(db, parts.join(' union all '))
+      } catch {
+        continue
+      }
+      const byChat = new Map(group.map((c) => [c.username, c]))
+      for (const [ch, lid, ts, sid, content, ctype] of rows) {
+        let body = textOf(content, ctype)
+        body = clean(splitSender(body)[1])
+        if (!body) continue
+        const c = byChat.get(ch)
+        hits.push({
+          chat: ch, chat_name: c ? c.name : ch, id: Number(lid), ts: Number(ts || 0),
+          wxid: i2u.get(Number(sid || 0)) || '', text: body.slice(0, 200),
+        })
+      }
     }
   }
   let i = 0

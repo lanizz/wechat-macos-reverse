@@ -104,16 +104,15 @@ def resolve(who):
 
 # ---------- 按发送者 ----------
 
-def _decode(rows, key):
+def _decode(rows, id2user):
     from . import wx as _wx
-    i2u = core._id2user()
     nm = core.names()
     me_ = core.me()
     out = []
     for lid, lt, ts, sid, content, ctype in rows:
         body = _wx.text_of(content, ctype) if content not in (None, "") else ""
         snd, body = _wx.split_sender(body)
-        snd = snd or i2u.get(int(sid or 0), "")
+        snd = snd or id2user.get(int(sid or 0), "")
         out.append({
             "id": int(lid), "ts": int(ts or 0), "type": core.label(lt),
             "from": "我" if snd == me_ else (nm.get(snd) or snd or "对方"),
@@ -124,39 +123,58 @@ def _decode(rows, key):
 
 
 def sender_candidates(chat, name):
-    """在会话里找名字匹配的发送者（先看最近的，再全表扫 rare 情况）。"""
+    """在会话里找名字匹配的发送者。sender_id 只在所属分库内唯一，带上 db。"""
     from . import wx as _wx
     key = core._key()
     t = chat["table"]
-    rows = _wx.q(core._msgdb(), f"select distinct real_sender_id from {t}", key)
-    ids = [int(r[0] or 0) for r in rows]
-    i2u = core._id2user(); nm = core.names()
+    nm = core.names()
     hits = []
-    for rid in ids:
-        if rid <= 0:
+    for db in core._shard_dbs():
+        if t not in core.shard_tables(db):
             continue
-        u = i2u.get(rid, "")
-        disp = nm.get(u) or u
-        if name in (disp or "") or name in (u or ""):
-            hits.append((u, rid, disp))
+        try:
+            rows = _wx.q(db, f"select distinct real_sender_id from {t}", key)
+        except RuntimeError:
+            continue
+        i2u = core._id2user(db)
+        for r in rows:
+            rid = int(r[0] or 0)
+            if rid <= 0:
+                continue
+            u = i2u.get(rid, "")
+            disp = nm.get(u) or u
+            if name in (disp or "") or name in (u or ""):
+                hits.append((u, rid, disp, db.name))
     return hits
 
 
-def fetch_by(chat, sender_ids, start=None, end=None, cap=20000):
+def fetch_by(chat, cands, start=None, end=None, cap=20000):
     from . import wx as _wx
     key = core._key()
     t = chat["table"]
-    cond = " or ".join(f"real_sender_id={i}" for i in sender_ids)
-    where = [f"({cond})"]
-    if start:
-        where.append(f"create_time >= {int(start)}")
-    if end:
-        where.append(f"create_time <= {int(end)}")
-    rows = _wx.q(core._msgdb(),
-                 f"select local_id,local_type,create_time,real_sender_id,message_content,"
-                 f"WCDB_CT_message_content from {t} where {' and '.join(where)} "
-                 f"order by create_time limit {int(cap)}", key)
-    return _decode(rows, key)
+    out = []
+    for db in core._shard_dbs():
+        if t not in core.shard_tables(db):
+            continue
+        sender_ids = [rid for _, rid, _, sdb in cands if sdb == db.name]
+        if not sender_ids:
+            continue
+        cond = " or ".join(f"real_sender_id={i}" for i in sender_ids)
+        where = [f"({cond})"]
+        if start:
+            where.append(f"create_time >= {int(start)}")
+        if end:
+            where.append(f"create_time <= {int(end)}")
+        try:
+            rows = _wx.q(db,
+                         f"select local_id,local_type,create_time,real_sender_id,message_content,"
+                         f"WCDB_CT_message_content from {t} where {' and '.join(where)} "
+                         f"order by create_time limit {int(cap)}", key)
+        except RuntimeError:
+            continue
+        out.extend(_decode(rows, core._id2user(db)))
+    out.sort(key=lambda m: (m["ts"], m["id"]))
+    return out[:int(cap)]
 
 
 # ---------- 取数 ----------
@@ -280,8 +298,8 @@ def main():
         cands = sender_candidates(chat, a.by)
         if not cands:
             raise SystemExit(f"会话「{chat['name']}」里没找到叫「{a.by}」的发送者")
-        rows = fetch_by(chat, [c[1] for c in cands], start, end)
-        who = "、".join(c[2] for c in cands)
+        rows = fetch_by(chat, cands, start, end)
+        who = "、".join(dict.fromkeys(c[2] for c in cands))
         span = "全部" if not start else f"{fmt_ts(start)} – {fmt_ts(end)}"
         if a.json:
             print(json.dumps({"chat": chat["name"], "by": who, "count": len(rows),

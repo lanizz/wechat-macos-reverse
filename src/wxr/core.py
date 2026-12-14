@@ -3,7 +3,7 @@
 读：APFS clone 一份 db_storage 快照，用 wxq 解密查询，不碰运行中文件。
 写：进程外调 WxAgent.app 模拟按键（需要辅助功能授权）。
 """
-import hashlib, json, os, pathlib, re, subprocess, sys, tempfile, time
+import hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, threading, time
 import html as _html
 
 from . import config as _cfg
@@ -21,8 +21,9 @@ WXAPP = _cfg.wxapp()
 WXAGENT = WXAPP / "Contents" / "MacOS" / "wxagent"
 CFG_PATH = _cfg.state_path("config.json")
 
-_cache = {"dir": None, "ts": 0.0, "tables": None, "id2user": None}
-_lock_ts = 0.0
+_cache = {"dir": None, "ts": 0.0, "tables": None, "shard_tables": {}, "id2user": {}}
+_snap_lock = threading.Lock()
+_snap_seq = 0
 
 TYPE_TAG = {1: "文本", 3: "图片", 34: "语音", 43: "视频", 47: "表情", 48: "位置", 49: "卡片", 50: "通话", 10000: "系统"}
 
@@ -38,41 +39,81 @@ def save_cfg(c):
 
 
 def _snap():
+    """每次刷新写到一个新目录：查询线程手里的旧快照不会被中途替换掉。"""
+    global _snap_seq
     now = time.time()
     if _cache["dir"] and now - _cache["ts"] < 1.0:
         return _cache["dir"]
-    msgdb = wx.dbdir(account()) / "message/message_0.db"
-    d = wx.snapshot([msgdb, pathlib.Path(str(msgdb) + "-wal"), pathlib.Path(str(msgdb) + "-shm")],
-                    dest=f"/tmp/wxassist_{os.getpid()}")
-    _cache.update(dir=d, ts=now)
-    return d
+    with _snap_lock:
+        now = time.time()
+        if _cache["dir"] and now - _cache["ts"] < 1.0:
+            return _cache["dir"]
+        _snap_seq += 1
+        root = pathlib.Path(f"/tmp/wxassist_{os.getpid()}")
+        d = wx.snapshot_shards(account(), dest=str(root / f"snap_{_snap_seq}"))
+        _cache.update(dir=d, ts=now, tables=None, shard_tables={}, id2user={})
+        for old in sorted(root.glob("snap_*"), key=lambda p: int(p.name.split("_")[-1]) if p.name.split("_")[-1].isdigit() else 0)[:-6]:
+            shutil.rmtree(old, ignore_errors=True)
+        return d
+
+
+def _shard_dbs():
+    """快照目录里的全部分库，按 message_N 的编号排序。"""
+    d = _snap()
+    out = [p for p in d.iterdir() if re.fullmatch(r"message_\d+\.db", p.name)]
+    return sorted(out, key=lambda p: int(p.name[len("message_"):-3]))
 
 
 def _msgdb():
-    return _snap() / "message_0.db"
+    """兼容旧调用：只代表第一个分库。新代码请用 _shard_dbs()。"""
+    dbs = _shard_dbs()
+    return dbs[0] if dbs else _snap() / "message_0.db"
 
 
 def _key():
     return wx.my_key(account())
 
 
+def shard_tables(db):
+    """某个分库里的 Msg_* 分表名集合（随快照缓存）。"""
+    slot = str(db)
+    tabs = _cache["shard_tables"].get(slot)
+    if tabs is None:
+        try:
+            tabs = {r[0] for r in wx.q(db, "select name from sqlite_master where type='table' "
+                                            "and name like 'Msg_%'", _key())}
+        except RuntimeError:
+            tabs = set()
+        _cache["shard_tables"][slot] = tabs
+    return tabs
+
+
 def table_of(username):
-    """Msg_<md5(username)>，不存在返回 None。"""
+    """Msg_<md5(username)>，在所有分库里找；都没有返回 None。"""
     t = "Msg_" + hashlib.md5(username.encode()).hexdigest()
     if _cache["tables"] is None:
-        rows = wx.q(_msgdb(), "select name from sqlite_master where type='table' and name like 'Msg_%'", _key())
-        _cache["tables"] = {r[0] for r in rows}
+        names = set()
+        for db in _shard_dbs():
+            names.update(shard_tables(db))
+        _cache["tables"] = names
     return t if t in _cache["tables"] else None
 
 
-def _id2user():
-    if _cache["id2user"] is None:
+def _id2user(db=None):
+    """real_sender_id → username。rowid 只在所属分库内唯一，必须按库解析。"""
+    db = db or _msgdb()
+    slot = str(db)
+    m = _cache["id2user"].get(slot)
+    if m is None:
         m = {}
-        for rowid, uname in wx.q(_msgdb(), "select rowid,user_name from Name2Id", _key()):
-            if uname:
-                m[int(rowid)] = uname
-        _cache["id2user"] = m
-    return _cache["id2user"]
+        try:
+            for rowid, uname in wx.q(db, "select rowid,user_name from Name2Id", _key()):
+                if uname:
+                    m[int(rowid)] = uname
+        except RuntimeError:
+            pass
+        _cache["id2user"][slot] = m
+    return m
 
 
 _names = {"ts": 0.0, "v": {}}
@@ -148,26 +189,35 @@ def messages(username, limit=60, before_ts=None, after_ts=None):
     if after_ts:
         where.append(f"create_time > {int(after_ts)}")
     w = ("where " + " and ".join(where)) if where else ""
-    rows = wx.q(_msgdb(),
-                f"select local_id,local_type,create_time,real_sender_id,message_content,"
-                f"WCDB_CT_message_content from {t} {w} order by local_id desc limit {int(limit)}", key)
-    i2u = _id2user()
+    n = int(limit)
     nm = names()
     my = me()
     out = []
-    for lid, lt, ts, sid, content, ctype in reversed(rows):
-        body = wx.text_of(content, ctype) if content not in (None, "") else ""
-        snd, body = wx.split_sender(body)
-        snd = snd or i2u.get(int(sid or 0), "")
-        mine = (snd == my)
-        out.append({
-            "id": int(lid), "ts": int(ts or 0), "type": label(lt),
-            "from": "me" if mine else (nm.get(snd) or snd or "对方"),
-            "sender": snd, "mine": mine,
-            "text": clean(body),
-            "raw_len": len(body or ""),
-        })
-    return out
+    for db in _shard_dbs():
+        if t not in shard_tables(db):
+            continue
+        try:
+            rows = wx.q(db,
+                        f"select local_id,local_type,create_time,real_sender_id,message_content,"
+                        f"WCDB_CT_message_content from {t} {w} "
+                        f"order by create_time desc, local_id desc limit {n}", key)
+        except RuntimeError:          # 这个分库里没有该会话的分表
+            continue
+        i2u = _id2user(db)
+        for lid, lt, ts, sid, content, ctype in rows:
+            body = wx.text_of(content, ctype) if content not in (None, "") else ""
+            snd, body = wx.split_sender(body)
+            snd = snd or i2u.get(int(sid or 0), "")
+            mine = (snd == my)
+            out.append({
+                "id": int(lid), "ts": int(ts or 0), "type": label(lt),
+                "from": "me" if mine else (nm.get(snd) or snd or "对方"),
+                "sender": snd, "mine": mine,
+                "text": clean(body),
+                "raw_len": len(body or ""),
+            })
+    out.sort(key=lambda m: (m["ts"], m["id"]))
+    return out[-n:] if n else []
 
 
 def latest_ts(username):

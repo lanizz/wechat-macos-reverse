@@ -34,7 +34,7 @@
 ## 安装
 
 ```bash
-git clone https://github.com/wang2032/wechat-macos-reverse.git
+git clone https://github.com/lanizz/wechat-macos-reverse.git
 cd wechat-macos-reverse
 
 make tools                 # 编译 wxq / wxdec / wxsql / wxhook.dylib 到 build/

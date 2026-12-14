@@ -45,15 +45,23 @@ def day_range(d):
 
 
 def collect(account, d, names, sessions, me):
-    msgdb = wx.dbdir(account)/"message/message_0.db"
-    snap = wx.snapshot([msgdb] + [pathlib.Path(str(msgdb)+s) for s in ("-wal", "-shm")])
-    md = snap/"message_0.db"
+    shards = wx.message_shards(account)
+    paths = []
+    for p in shards:
+        paths += [p, pathlib.Path(str(p) + "-wal"), pathlib.Path(str(p) + "-shm")]
+    snap = wx.snapshot(paths)
     key = wx.my_key(account)
 
-    id2user = {}
-    for rowid, uname in wx.q(md, "select rowid,user_name from Name2Id", key):
-        if uname:
-            id2user[int(rowid)] = uname
+    shard_data = []          # (快照里的分库, 本库 real_sender_id → username)
+    for src in shards:
+        db = snap/src.name
+        if not db.exists():
+            continue
+        id2user = {}
+        for rowid, uname in wx.q(db, "select rowid,user_name from Name2Id", key):
+            if uname:
+                id2user[int(rowid)] = uname
+        shard_data.append((db, id2user))
 
     lo, hi = day_range(d)
     active = {u: s for u, s in sessions.items() if lo - 86400 <= s["last"] < hi + 86400}
@@ -61,22 +69,23 @@ def collect(account, d, names, sessions, me):
     out = []
     for user in active:
         t = "Msg_" + hashlib.md5(user.encode()).hexdigest()
-        try:
-            rows = wx.q(md, f"select local_type,create_time,real_sender_id,"
-                            f"message_content,WCDB_CT_message_content from {t} "
-                            f"where create_time>={lo} and create_time<{hi} order by create_time", key)
-        except RuntimeError:
-            continue
-        if not rows:
-            continue
         msgs = []
-        for lt, ts, sid, content, ctype in rows:
-            body = wx.text_of(content, ctype) if content not in (None, "") else ""
-            snd, body = wx.split_sender(body)
-            snd = snd or id2user.get(int(sid or 0), "")
-            kind = label(int(lt or 0))
-            txt = clean(body)
-            msgs.append(dict(ts=int(ts), sender=snd, mine=(snd == me), kind=kind, text=txt))
+        for db, id2user in shard_data:
+            try:
+                rows = wx.q(db, f"select local_type,create_time,real_sender_id,"
+                                f"message_content,WCDB_CT_message_content from {t} "
+                                f"where create_time>={lo} and create_time<{hi} order by create_time", key)
+            except RuntimeError:
+                continue
+            for lt, ts, sid, content, ctype in rows:
+                body = wx.text_of(content, ctype) if content not in (None, "") else ""
+                snd, body = wx.split_sender(body)
+                snd = snd or id2user.get(int(sid or 0), "")
+                msgs.append(dict(ts=int(ts), sender=snd, mine=(snd == me),
+                                 kind=label(int(lt or 0)), text=clean(body)))
+        if not msgs:
+            continue
+        msgs.sort(key=lambda m: m["ts"])
         mine = [m for m in msgs if m["mine"]]
         if not mine:                       # 我没说话 = 没参与
             continue
